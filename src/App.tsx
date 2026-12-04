@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  addGuruAccount,
   fetchDocs,
   fetchDriveConfig,
   fetchFileBlob,
@@ -36,6 +37,7 @@ import {
   type ArchiveDoc,
   type DocType,
   type DriveConfig,
+  type GuruProfile,
   type ReviewStatus,
   type UserRole,
   type ViewKey,
@@ -234,11 +236,19 @@ const tgl = () =>
 
 export default function App() {
   const [authConfigured, setAuthConfigured] = useState<boolean | null>(null);
+  const [gurus, setGurus] = useState<GuruProfile[]>([]);
+  const [hasDefaultGuru, setHasDefaultGuru] = useState(false);
+  const [selectedGuruId, setSelectedGuruId] = useState('');
+  const [addingGuru, setAddingGuru] = useState(false);
+  const [newGuruName, setNewGuruName] = useState('');
+  const [newGuruPw, setNewGuruPw] = useState('');
   const [token, setToken] = useState<string | null>(null);
   const [role, setRole] = useState<UserRole | null>(null);
+  const [actorName, setActorName] = useState<string>('');
   const [pendingRole, setPendingRole] = useState<UserRole>('Guru');
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
+  const [setupGuruName, setSetupGuruName] = useState('Guru 1');
   const [setupGuruPw, setSetupGuruPw] = useState('');
   const [setupKepsekPw, setSetupKepsekPw] = useState('');
   const [setupSuccess, setSetupSuccess] = useState('');
@@ -328,10 +338,34 @@ export default function App() {
     [],
   );
 
+  const syncAuthMeta = useCallback(
+    (res: {
+      configured: boolean;
+      hasDefaultGuru: boolean;
+      gurus: GuruProfile[];
+    }) => {
+      setAuthConfigured(res.configured);
+      setHasDefaultGuru(res.hasDefaultGuru);
+      setGurus(res.gurus);
+      setSelectedGuruId((prev) => {
+        if (prev && (res.gurus.some((g) => g.id === prev) || (prev === '__default__' && res.hasDefaultGuru))) {
+          return prev;
+        }
+        if (res.gurus.length > 0) return res.gurus[0].id;
+        if (res.hasDefaultGuru) return '__default__';
+        return '';
+      });
+      if (!res.gurus.length && !res.hasDefaultGuru) {
+        setAddingGuru(true);
+      }
+    },
+    [],
+  );
+
   const checkAuthStatus = useCallback(() => {
     setLoginErr('');
     getAuthStatus()
-      .then((res) => setAuthConfigured(res.configured))
+      .then((res) => syncAuthMeta(res))
       .catch((err) => {
         setAuthConfigured(true);
         setLoginErr(
@@ -340,7 +374,7 @@ export default function App() {
             : 'Tidak dapat terhubung ke server autentikasi.',
         );
       });
-  }, []);
+  }, [syncAuthMeta]);
 
   useEffect(() => {
     checkAuthStatus();
@@ -434,8 +468,9 @@ export default function App() {
     setSetupSuccess('');
     setAuthBusy(true);
     try {
-      await setupPasscodes(setupGuruPw, setupKepsekPw);
-      setAuthConfigured(true);
+      const res = await setupPasscodes(setupGuruPw, setupKepsekPw, setupGuruName);
+      syncAuthMeta(res);
+      setAddingGuru(false);
       setSetupGuruPw('');
       setSetupKepsekPw('');
       setSetupSuccess('Kata sandi Guru dan Kepala Sekolah tersimpan. Silakan masuk.');
@@ -446,14 +481,55 @@ export default function App() {
     }
   };
 
+  const handleAddGuruSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoginErr('');
+    setSetupSuccess('');
+    const cleanName = newGuruName.trim();
+    if (cleanName.length < 2) {
+      setLoginErr('Nama guru minimal 2 karakter.');
+      return;
+    }
+    if (newGuruPw.length < 4) {
+      setLoginErr('Kata sandi guru minimal 4 karakter.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const created = await addGuruAccount(cleanName, newGuruPw);
+      setGurus(created.gurus);
+      setSelectedGuruId(created.guru.id);
+      setAddingGuru(false);
+      setNewGuruName('');
+      setNewGuruPw('');
+      setPassword('');
+      setSetupSuccess(
+        `Akun guru "${created.guru.name}" ditambahkan. Masukkan kata sandinya untuk masuk.`,
+      );
+    } catch (err) {
+      setLoginErr(err instanceof Error ? err.message : 'Gagal menambahkan akun guru.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const handleLoginSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setLoginErr('');
+    if (pendingRole === 'Guru' && !selectedGuruId) {
+      setLoginErr('Tambahkan atau pilih akun guru terlebih dahulu.');
+      return;
+    }
     setAuthBusy(true);
     try {
-      const res = await loginRole(pendingRole, password);
+      const res = await loginRole(
+        pendingRole,
+        password,
+        pendingRole === 'Guru' ? selectedGuruId : undefined,
+      );
       setToken(res.token);
       setRole(res.role);
+      setActorName(res.actorName || res.role);
       setPassword('');
       setView('home');
       setFlash(null);
@@ -885,8 +961,18 @@ export default function App() {
         {authConfigured === false ? (
           <form className="lgr" onSubmit={handleSetupSubmit}>
             <h2>Atur kata sandi</h2>
-            <p className="sub">Tentukan kata sandi awal untuk Guru dan Kepala Sekolah.</p>
-            <label htmlFor="setup-guru-pw">Kata sandi Guru</label>
+            <p className="sub">Tentukan akun guru pertama dan kata sandi Kepala Sekolah.</p>
+            <label htmlFor="setup-guru-name">Nama Guru pertama</label>
+            <input
+              type="text"
+              id="setup-guru-name"
+              placeholder="Contoh: Bu Siti"
+              value={setupGuruName}
+              onChange={(e) => setSetupGuruName(e.target.value)}
+              minLength={2}
+              required
+            />
+            <label htmlFor="setup-guru-pw">Kata sandi Guru pertama</label>
             <input
               type={showPw ? 'text' : 'password'}
               id="setup-guru-pw"
@@ -922,60 +1008,159 @@ export default function App() {
             </button>
           </form>
         ) : (
-          <form className="lgr" onSubmit={handleLoginSubmit}>
-            <h2>Masuk sistem</h2>
-            <p className="sub">Pilih peran untuk membuka arsip.</p>
-            {setupSuccess && (
-              <div className="msg ok" role="status">
-                {setupSuccess}
-              </div>
-            )}
-            <b className="pl">Peran</b>
-            {roles.map(([name, desc, bgCls, iconName]) => (
-              <button
-                key={name}
-                type="button"
-                className={`rl${name === pendingRole ? ' on' : ''}`}
-                onClick={() => {
-                  setPendingRole(name);
-                  setLoginErr('');
-                }}
-              >
-                <span className={bgCls}>
-                  <NavIcon name={iconName} />
-                </span>
-                <span className="tx">
-                  <b>{name}</b>
-                  <small>{desc}</small>
-                </span>
-              </button>
-            ))}
+          (() => {
+            const guruOptions: GuruProfile[] = [
+              ...gurus,
+              ...(hasDefaultGuru ? [{ id: '__default__', name: 'Guru (Umum)' }] : []),
+            ];
+            const isAddingGuruMode = pendingRole === 'Guru' && (addingGuru || guruOptions.length === 0);
 
-            <label htmlFor="pw-input">Kata sandi</label>
-            <input
-              type={showPw ? 'text' : 'password'}
-              id="pw-input"
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-            <label className="cb">
-              <input
-                type="checkbox"
-                checked={showPw}
-                onChange={(e) => setShowPw(e.target.checked)}
-              />{' '}
-              Tampilkan kata sandi
-            </label>
-            {loginErr && (
-              <div className="msg err" role="alert">
-                {loginErr}
-              </div>
-            )}
-            <button type="submit" className="go" disabled={authBusy || authConfigured === null}>
-              {authBusy ? 'Memeriksa...' : 'Masuk'}
-            </button>
-          </form>
+            return (
+              <form
+                className="lgr"
+                onSubmit={isAddingGuruMode ? handleAddGuruSubmit : handleLoginSubmit}
+              >
+                <h2>Masuk sistem</h2>
+                <p className="sub">Pilih peran untuk membuka arsip.</p>
+                {setupSuccess && (
+                  <div className="msg ok" role="status">
+                    {setupSuccess}
+                  </div>
+                )}
+                <b className="pl">Peran</b>
+                {roles.map(([name, desc, bgCls, iconName]) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className={`rl${name === pendingRole ? ' on' : ''}`}
+                    onClick={() => {
+                      setPendingRole(name);
+                      setLoginErr('');
+                      setSetupSuccess('');
+                    }}
+                  >
+                    <span className={bgCls}>
+                      <NavIcon name={iconName} />
+                    </span>
+                    <span className="tx">
+                      <b>{name}</b>
+                      <small>{desc}</small>
+                    </span>
+                  </button>
+                ))}
+
+                {pendingRole === 'Guru' && (
+                  <div className="guru-box">
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <b className="text-[15px]">Opsi akun Guru</b>
+                      {guruOptions.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn link text-[15px]"
+                          onClick={() => {
+                            setAddingGuru((prev) => !prev);
+                            setLoginErr('');
+                            setSetupSuccess('');
+                          }}
+                        >
+                          {isAddingGuruMode ? 'Pilih guru yang ada' : '+ Tambah guru'}
+                        </button>
+                      )}
+                    </div>
+
+                    {isAddingGuruMode ? (
+                      <>
+                        <label htmlFor="new-guru-name" className="mt-1">
+                          Nama guru baru
+                        </label>
+                        <input
+                          type="text"
+                          id="new-guru-name"
+                          placeholder="Contoh: Bu Siti / Pak Ahmad"
+                          value={newGuruName}
+                          onChange={(e) => setNewGuruName(e.target.value)}
+                          minLength={2}
+                          maxLength={60}
+                          required
+                        />
+                        <label htmlFor="new-guru-pw">Kata sandi khusus guru ini</label>
+                        <input
+                          type={showPw ? 'text' : 'password'}
+                          id="new-guru-pw"
+                          placeholder="Minimal 4 karakter"
+                          value={newGuruPw}
+                          onChange={(e) => setNewGuruPw(e.target.value)}
+                          minLength={4}
+                          maxLength={128}
+                          required
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <label htmlFor="guru-select" className="mt-1">
+                          Pilih nama Guru
+                        </label>
+                        <select
+                          id="guru-select"
+                          value={selectedGuruId}
+                          onChange={(e) => {
+                            setSelectedGuruId(e.target.value);
+                            setPassword('');
+                            setLoginErr('');
+                          }}
+                        >
+                          {guruOptions.map((g) => (
+                            <option key={g.id} value={g.id}>
+                              {g.name}
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {!isAddingGuruMode && (
+                  <>
+                    <label htmlFor="pw-input">
+                      Kata sandi{' '}
+                      {pendingRole === 'Guru' && selectedGuruId
+                        ? `(${guruOptions.find((g) => g.id === selectedGuruId)?.name || 'Guru'})`
+                        : ''}
+                    </label>
+                    <input
+                      type={showPw ? 'text' : 'password'}
+                      id="pw-input"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                    />
+                  </>
+                )}
+
+                <label className="cb">
+                  <input
+                    type="checkbox"
+                    checked={showPw}
+                    onChange={(e) => setShowPw(e.target.checked)}
+                  />{' '}
+                  Tampilkan kata sandi
+                </label>
+                {loginErr && (
+                  <div className="msg err" role="alert">
+                    {loginErr}
+                  </div>
+                )}
+                <button type="submit" className="go" disabled={authBusy || authConfigured === null}>
+                  {authBusy
+                    ? 'Memproses...'
+                    : isAddingGuruMode
+                      ? 'Simpan & tambah guru'
+                      : 'Masuk'}
+                </button>
+              </form>
+            );
+          })()
         )}
       </main>
     );
@@ -1066,7 +1251,7 @@ export default function App() {
             <small>Paudqu Attakwin</small>
           </div>
           <div className="who">
-            {role}
+            {role === 'Guru' && actorName && actorName !== 'Guru' ? `Guru · ${actorName}` : role}
             <br />
             <button
               type="button"
@@ -1083,6 +1268,7 @@ export default function App() {
               onClick={() => {
                 setToken(null);
                 setRole(null);
+                setActorName('');
                 setDocs([]);
                 setSelId(null);
                 setRvId(null);

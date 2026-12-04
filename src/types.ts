@@ -4,6 +4,18 @@ export type AcademicYear = '2026/2027' | '2025/2026' | '2024/2025' | '2023/2024'
 export type ReviewStatus = 'Disetujui' | 'Perlu Catatan';
 export type ViewKey = 'home' | 'upload' | 'grp' | 'find' | 'review';
 
+export interface GuruProfile {
+  id: string;
+  name: string;
+}
+
+export interface AuthStatusResponse {
+  configured: boolean;
+  kepsekConfigured: boolean;
+  hasDefaultGuru: boolean;
+  gurus: GuruProfile[];
+}
+
 export const TYPES: DocType[] = ['RPPM', 'RPPH', 'Laporan', 'Worksheet'];
 export const YEARS: AcademicYear[] = ['2026/2027', '2025/2026', '2024/2025', '2023/2024'];
 export const OK_EXT = [

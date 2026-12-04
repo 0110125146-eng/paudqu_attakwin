@@ -62,9 +62,17 @@ interface StoredPasscodeHash {
   hash: string;
 }
 
+interface GuruAccountRecord {
+  id: string;
+  name: string;
+  passcode: StoredPasscodeHash;
+  createdAt: number;
+}
+
 interface AuthConfigStore {
   guru?: StoredPasscodeHash;
   kepsek?: StoredPasscodeHash;
+  gurus?: GuruAccountRecord[];
 }
 
 const VALID_TYPES = new Set<string>(['RPPM', 'RPPH', 'Laporan', 'Worksheet']);
@@ -201,6 +209,7 @@ const supabase: SupabaseClient | null = initSupabaseClient();
 
 interface SessionRequest extends Request {
   sessionRole?: UserRole;
+  sessionActor?: string;
 }
 
 function resolveInsideUploads(filename: string): string | null {
@@ -313,36 +322,92 @@ function getEnvPasscodes(): { guru: string; kepsek: string } {
   return { guru, kepsek };
 }
 
+async function getAuthStatusInfo(): Promise<{
+  configured: boolean;
+  kepsekConfigured: boolean;
+  hasDefaultGuru: boolean;
+  gurus: Array<{ id: string; name: string }>;
+}> {
+  const { guru: envGuru, kepsek: envKepsek } = getEnvPasscodes();
+  const store = await readAuthStore();
+  const gurus = (Array.isArray(store.gurus) ? store.gurus : []).map((g) => ({
+    id: g.id,
+    name: g.name,
+  }));
+  const hasDefaultGuru = Boolean(envGuru || store.guru);
+  const kepsekConfigured = Boolean(envKepsek || store.kepsek);
+  return {
+    configured: kepsekConfigured,
+    kepsekConfigured,
+    hasDefaultGuru,
+    gurus,
+  };
+}
+
 async function isPasscodeConfigured(): Promise<boolean> {
-  const { guru: envGuru, kepsek: envKepsek } = getEnvPasscodes();
-  if (envGuru && envKepsek) return true;
-  const store = await readAuthStore();
-  const hasGuru = Boolean(envGuru || store.guru);
-  const hasKepsek = Boolean(envKepsek || store.kepsek);
-  return hasGuru && hasKepsek;
+  const info = await getAuthStatusInfo();
+  return info.configured;
 }
 
-async function verifyRolePassword(role: UserRole, password: string): Promise<boolean> {
+async function verifyRoleLogin(
+  role: UserRole,
+  password: string,
+  guruId?: string,
+): Promise<{ ok: boolean; actorName: string; reason?: string }> {
   const { guru: envGuru, kepsek: envKepsek } = getEnvPasscodes();
-
-  if (role === 'Guru' && envGuru) {
-    return verifyConstantTimeString(password, envGuru);
-  }
-  if (role === 'Kepala Sekolah' && envKepsek) {
-    return verifyConstantTimeString(password, envKepsek);
-  }
-
   const store = await readAuthStore();
-  if (role === 'Guru') {
-    return store.guru ? verifyScryptHash(password, store.guru) : false;
+
+  if (role === 'Kepala Sekolah') {
+    const ok = envKepsek
+      ? verifyConstantTimeString(password, envKepsek)
+      : store.kepsek
+        ? verifyScryptHash(password, store.kepsek)
+        : false;
+    return { ok, actorName: 'Kepala Sekolah' };
   }
-  return store.kepsek ? verifyScryptHash(password, store.kepsek) : false;
+
+  const guruList = Array.isArray(store.gurus) ? store.gurus : [];
+  if (guruId && guruId !== '__default__') {
+    const target = guruList.find((g) => g.id === guruId);
+    if (!target) {
+      return { ok: false, actorName: 'Guru', reason: 'Akun guru tidak ditemukan.' };
+    }
+    return {
+      ok: verifyScryptHash(password, target.passcode),
+      actorName: target.name,
+    };
+  }
+
+  if (guruId === '__default__' || envGuru || store.guru) {
+    const ok = envGuru
+      ? verifyConstantTimeString(password, envGuru)
+      : store.guru
+        ? verifyScryptHash(password, store.guru)
+        : false;
+    if (ok) return { ok: true, actorName: 'Guru' };
+    if (guruId === '__default__') return { ok: false, actorName: 'Guru' };
+  }
+
+  if (!guruId && guruList.length === 1) {
+    const only = guruList[0];
+    return {
+      ok: verifyScryptHash(password, only.passcode),
+      actorName: only.name,
+    };
+  }
+
+  if (!guruId && guruList.length > 1) {
+    return { ok: false, actorName: 'Guru', reason: 'Pilih akun guru terlebih dahulu.' };
+  }
+
+  return { ok: false, actorName: 'Guru' };
 }
 
-function createSessionToken(role: UserRole): string {
+function createSessionToken(role: UserRole, actorName: string): string {
   const payload = Buffer.from(
     JSON.stringify({
       role,
+      actorName,
       exp: Date.now() + 24 * 60 * 60 * 1000,
     }),
     'utf8',
@@ -354,7 +419,7 @@ function createSessionToken(role: UserRole): string {
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(token: string): UserRole | null {
+function verifySessionToken(token: string): { role: UserRole; actorName: string } | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
@@ -372,11 +437,16 @@ function verifySessionToken(token: string): UserRole | null {
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       role?: string;
+      actorName?: string;
       exp?: number;
     };
     if (!parsed.exp || Date.now() > parsed.exp) return null;
     if (parsed.role === 'Guru' || parsed.role === 'Kepala Sekolah') {
-      return parsed.role;
+      const actorName =
+        typeof parsed.actorName === 'string' && parsed.actorName.trim()
+          ? parsed.actorName.trim().slice(0, 60)
+          : parsed.role;
+      return { role: parsed.role, actorName };
     }
     return null;
   } catch {
@@ -391,12 +461,13 @@ function requireSession(req: SessionRequest, res: Response, next: NextFunction):
     return;
   }
   const token = header.slice('Bearer '.length).trim();
-  const role = verifySessionToken(token);
-  if (!role) {
+  const session = verifySessionToken(token);
+  if (!session) {
     res.status(401).json({ error: 'Sesi masuk tidak valid atau sudah kedaluwarsa.' });
     return;
   }
-  req.sessionRole = role;
+  req.sessionRole = session.role;
+  req.sessionActor = session.actorName;
   next();
 }
 
@@ -620,7 +691,7 @@ export function createApiApp(): express.Express {
   app.get('/api/auth/status', async (_req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ configured: await isPasscodeConfigured() });
+      res.json(await getAuthStatusInfo());
     } catch (err) {
       console.error('Failed to read auth status:', err);
       res.status(500).json({ error: 'Gagal memeriksa status autentikasi.' });
@@ -634,9 +705,15 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const body = req.body as { guruPassword?: unknown; kepsekPassword?: unknown };
+      const body = req.body as {
+        guruPassword?: unknown;
+        kepsekPassword?: unknown;
+        guruName?: unknown;
+      };
       const guruPw = typeof body.guruPassword === 'string' ? body.guruPassword : '';
       const kepsekPw = typeof body.kepsekPassword === 'string' ? body.kepsekPassword : '';
+      const rawGuruName = typeof body.guruName === 'string' ? body.guruName.trim() : '';
+      const guruName = (rawGuruName || 'Guru 1').slice(0, 60);
 
       if (guruPw.length < 4 || kepsekPw.length < 4) {
         res.status(400).json({ error: 'Kata sandi minimal 4 karakter untuk masing-masing peran.' });
@@ -647,18 +724,94 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      const existing = await readAuthStore();
+      const firstGuru: GuruAccountRecord = {
+        id: `g_${crypto.randomBytes(6).toString('hex')}`,
+        name: guruName,
+        passcode: hashPasscode(guruPw),
+        createdAt: Date.now(),
+      };
       const nextStore: AuthConfigStore = {
-        guru: hashPasscode(guruPw),
+        ...existing,
         kepsek: hashPasscode(kepsekPw),
+        gurus: [...(Array.isArray(existing.gurus) ? existing.gurus : []), firstGuru],
       };
       await writeAuthStore(nextStore);
-      res.status(201).json({ configured: true });
+      res.status(201).json(await getAuthStatusInfo());
     } catch (err) {
       console.error('Failed to save passcodes:', err);
       const msg =
         err instanceof Error && err.message.includes('Supabase Storage')
           ? err.message
           : 'Gagal menyimpan kata sandi ke server.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/gurus', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      if (process.env.VERCEL && !supabase) {
+        res.status(500).json({
+          error:
+            'Menambah akun guru di Vercel memerlukan Supabase Storage (SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY).',
+        });
+        return;
+      }
+
+      const body = req.body as { name?: unknown; password?: unknown };
+      const name = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (name.length < 2 || name.length > 60) {
+        res.status(400).json({ error: 'Nama guru harus 2 sampai 60 karakter.' });
+        return;
+      }
+      if (password.length < 4 || password.length > 128) {
+        res.status(400).json({ error: 'Kata sandi guru minimal 4 dan maksimal 128 karakter.' });
+        return;
+      }
+
+      const store = await readAuthStore();
+      const currentGurus = Array.isArray(store.gurus) ? store.gurus : [];
+      if (currentGurus.length >= 100) {
+        res.status(400).json({ error: 'Batas maksimal 100 akun guru telah tercapai.' });
+        return;
+      }
+
+      const lowerName = name.toLowerCase();
+      if (
+        lowerName === 'guru (umum)' ||
+        currentGurus.some((g) => g.name.toLowerCase() === lowerName)
+      ) {
+        res.status(409).json({
+          error: `Nama guru "${name}" sudah terdaftar. Pilih dari daftar atau gunakan nama lain.`,
+        });
+        return;
+      }
+
+      const created: GuruAccountRecord = {
+        id: `g_${crypto.randomBytes(6).toString('hex')}`,
+        name,
+        passcode: hashPasscode(password),
+        createdAt: Date.now(),
+      };
+      const nextGurus = [...currentGurus, created];
+      await writeAuthStore({
+        ...store,
+        gurus: nextGurus,
+      });
+
+      res.status(201).json({
+        guru: { id: created.id, name: created.name },
+        gurus: nextGurus.map((g) => ({ id: g.id, name: g.name })),
+      });
+    } catch (err) {
+      console.error('Failed to add guru account:', err);
+      const msg =
+        err instanceof Error && err.message.includes('Supabase Storage')
+          ? err.message
+          : 'Gagal menambahkan akun guru baru ke server.';
       res.status(500).json({ error: msg });
     }
   });
@@ -670,21 +823,26 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const body = req.body as { role?: unknown; password?: unknown };
-      const role = body.role === 'Kepala Sekolah' ? 'Kepala Sekolah' : body.role === 'Guru' ? 'Guru' : null;
+      const body = req.body as { role?: unknown; password?: unknown; guruId?: unknown };
+      const role =
+        body.role === 'Kepala Sekolah' ? 'Kepala Sekolah' : body.role === 'Guru' ? 'Guru' : null;
       const password = typeof body.password === 'string' ? body.password : '';
+      const guruId = typeof body.guruId === 'string' ? body.guruId.trim() : undefined;
 
       if (!role) {
         res.status(400).json({ error: 'Peran tidak valid.' });
         return;
       }
-      if (!(await verifyRolePassword(role, password))) {
-        res.status(401).json({ error: 'Kata sandi salah. Periksa lalu coba lagi.' });
+      const check = await verifyRoleLogin(role, password, guruId);
+      if (!check.ok) {
+        res
+          .status(401)
+          .json({ error: check.reason || 'Kata sandi salah. Periksa lalu coba lagi.' });
         return;
       }
 
-      const token = createSessionToken(role);
-      res.json({ token, role });
+      const token = createSessionToken(role, check.actorName);
+      res.json({ token, role, actorName: check.actorName });
     } catch (err) {
       console.error('Login failed:', err);
       res.status(500).json({ error: 'Terjadi kesalahan saat masuk.' });
@@ -771,7 +929,7 @@ export function createApiApp(): express.Express {
               file_id: fileId,
               file_name: cleanName,
               file_type: mimeType,
-              by_role: 'Guru',
+              by_role: req.sessionActor || 'Guru',
             })
             .select()
             .single();
@@ -796,7 +954,7 @@ export function createApiApp(): express.Express {
           fileId,
           fileName: cleanName,
           fileType: mimeType,
-          by: 'Guru',
+          by: req.sessionActor || 'Guru',
           summary: '',
           ts: Date.now(),
           history: [],

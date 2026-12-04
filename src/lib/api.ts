@@ -1,9 +1,11 @@
 import type {
   AcademicYear,
   ArchiveDoc,
+  AuthStatusResponse,
   DocType,
   DriveConfig,
   DriveFileInfo,
+  GuruProfile,
   ReviewStatus,
   UserRole,
 } from '../types.ts';
@@ -16,33 +18,47 @@ async function parseJson<T>(res: Response): Promise<T> {
   return data;
 }
 
-export async function getAuthStatus(): Promise<{ configured: boolean }> {
+export async function getAuthStatus(): Promise<AuthStatusResponse> {
   const res = await fetch('/api/auth/status', { cache: 'no-store' });
-  return parseJson<{ configured: boolean }>(res);
+  return parseJson<AuthStatusResponse>(res);
 }
 
 export async function setupPasscodes(
   guruPassword: string,
   kepsekPassword: string,
-): Promise<{ configured: boolean }> {
+  guruName?: string,
+): Promise<AuthStatusResponse> {
   const res = await fetch('/api/auth/setup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ guruPassword, kepsekPassword }),
+    body: JSON.stringify({ guruPassword, kepsekPassword, guruName }),
   });
-  return parseJson<{ configured: boolean }>(res);
+  return parseJson<AuthStatusResponse>(res);
+}
+
+export async function addGuruAccount(
+  name: string,
+  password: string,
+): Promise<{ guru: GuruProfile; gurus: GuruProfile[] }> {
+  const res = await fetch('/api/auth/gurus', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, password }),
+  });
+  return parseJson<{ guru: GuruProfile; gurus: GuruProfile[] }>(res);
 }
 
 export async function loginRole(
   role: UserRole,
   password: string,
-): Promise<{ token: string; role: UserRole }> {
+  guruId?: string,
+): Promise<{ token: string; role: UserRole; actorName: string }> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role, password }),
+    body: JSON.stringify({ role, password, guruId }),
   });
-  return parseJson<{ token: string; role: UserRole }>(res);
+  return parseJson<{ token: string; role: UserRole; actorName: string }>(res);
 }
 
 export async function fetchDocs(token: string): Promise<ArchiveDoc[]> {

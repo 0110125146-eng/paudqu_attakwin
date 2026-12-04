@@ -710,10 +710,26 @@ nav.bnav button[aria-current="page"] {
 }
 
 .lgr input[type="password"],
-.lgr input[type="text"] {
+.lgr input[type="text"],
+.lgr select {
   background: #fff;
   color: #1b2a6b;
   border-color: #d9e2f7;
+}
+
+.lgr .guru-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 2px solid #d9e2f7;
+  background: #f5f9ff;
+  color: #1b2a6b;
+}
+
+.lgr .guru-box .btn.link {
+  color: #1b5ec4;
+  min-height: auto;
+  padding: 2px 4px;
 }
 
 .lgr .cb {
