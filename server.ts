@@ -113,11 +113,6 @@ const DOCS_FILE = path.join(DATA_DIR, 'documents.json');
 const AUTH_FILE = path.join(DATA_DIR, 'auth-config.json');
 const DRIVE_CONFIG_FILE = path.join(DATA_DIR, 'drive-config.json');
 
-const RUNTIME_SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
-
 const stripQuotes = (val: string | undefined): string =>
   (val || '').trim().replace(/^['"]+|['"]+$/g, '');
 
@@ -142,6 +137,18 @@ const RAW_SUPABASE_URL = stripQuotes(process.env.SUPABASE_URL);
 const SUPABASE_URL = normalizeHttpUrl(RAW_SUPABASE_URL) || '';
 const SUPABASE_SERVICE_ROLE_KEY = stripQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
 const SUPABASE_BUCKET = stripQuotes(process.env.SUPABASE_STORAGE_BUCKET) || 'arsip-attakwin';
+
+const RUNTIME_SESSION_SECRET = (() => {
+  const envSecret = stripQuotes(process.env.SESSION_SECRET);
+  if (envSecret.length >= 16) return envSecret;
+  if (SUPABASE_SERVICE_ROLE_KEY) {
+    return crypto
+      .createHmac('sha256', 'arsip-attakwin-session-v1')
+      .update(SUPABASE_SERVICE_ROLE_KEY)
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+})();
 
 function initSupabaseClient(): SupabaseClient | null {
   if (!RAW_SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
@@ -200,7 +207,19 @@ function verifyConstantTimeString(input: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function readAuthStore(): AuthConfigStore {
+async function readAuthStore(): Promise<AuthConfigStore> {
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .download('__auth_config.json');
+      if (!error && data) {
+        return JSON.parse(await data.text()) as AuthConfigStore;
+      }
+    } catch {
+      // Fallback to local if not yet created in bucket
+    }
+  }
   if (!fs.existsSync(AUTH_FILE)) return {};
   try {
     return JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as AuthConfigStore;
@@ -209,35 +228,51 @@ function readAuthStore(): AuthConfigStore {
   }
 }
 
-function writeAuthStore(store: AuthConfigStore): void {
+async function writeAuthStore(store: AuthConfigStore): Promise<void> {
+  if (supabase) {
+    const payload = Buffer.from(JSON.stringify(store, null, 2), 'utf8');
+    const { error } = await supabase.storage
+      .from(SUPABASE_BUCKET)
+      .upload('__auth_config.json', payload, {
+        contentType: 'application/json',
+        upsert: true,
+      });
+    if (error) {
+      throw new Error(`Storage auth save failed: ${error.message}`);
+    }
+    return;
+  }
   const tmp = `${AUTH_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
   fs.renameSync(tmp, AUTH_FILE);
 }
 
-function isPasscodeConfigured(): boolean {
+async function isPasscodeConfigured(): Promise<boolean> {
   const envGuru = process.env.GURU_PASSCODE?.trim();
   const envKepsek = process.env.KEPSEK_PASSCODE?.trim();
-  const store = readAuthStore();
+  if (envGuru && envKepsek) return true;
+  const store = await readAuthStore();
   const hasGuru = Boolean(envGuru || store.guru);
   const hasKepsek = Boolean(envKepsek || store.kepsek);
   return hasGuru && hasKepsek;
 }
 
-function verifyRolePassword(role: UserRole, password: string): boolean {
+async function verifyRolePassword(role: UserRole, password: string): Promise<boolean> {
   const envGuru = process.env.GURU_PASSCODE?.trim();
   const envKepsek = process.env.KEPSEK_PASSCODE?.trim();
-  const store = readAuthStore();
 
-  if (role === 'Guru') {
-    if (envGuru) return verifyConstantTimeString(password, envGuru);
-    if (store.guru) return verifyScryptHash(password, store.guru);
-    return false;
+  if (role === 'Guru' && envGuru) {
+    return verifyConstantTimeString(password, envGuru);
+  }
+  if (role === 'Kepala Sekolah' && envKepsek) {
+    return verifyConstantTimeString(password, envKepsek);
   }
 
-  if (envKepsek) return verifyConstantTimeString(password, envKepsek);
-  if (store.kepsek) return verifyScryptHash(password, store.kepsek);
-  return false;
+  const store = await readAuthStore();
+  if (role === 'Guru') {
+    return store.guru ? verifyScryptHash(password, store.guru) : false;
+  }
+  return store.kepsek ? verifyScryptHash(password, store.kepsek) : false;
 }
 
 function createSessionToken(role: UserRole): string {
@@ -457,67 +492,82 @@ const upload = multer({
   },
 });
 
-async function startServer(): Promise<void> {
+export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, storage: supabase ? 'supabase' : 'local' });
   });
 
-  app.get('/api/auth/status', (_req, res) => {
-    res.json({ configured: isPasscodeConfigured() });
+  app.get('/api/auth/status', async (_req, res) => {
+    try {
+      res.json({ configured: await isPasscodeConfigured() });
+    } catch (err) {
+      console.error('Failed to read auth status:', err);
+      res.status(500).json({ error: 'Gagal memeriksa status autentikasi.' });
+    }
   });
 
-  app.post('/api/auth/setup', (req, res) => {
-    if (isPasscodeConfigured()) {
-      res.status(409).json({ error: 'Kata sandi sudah diatur sebelumnya.' });
-      return;
-    }
+  app.post('/api/auth/setup', async (req, res) => {
+    try {
+      if (await isPasscodeConfigured()) {
+        res.status(409).json({ error: 'Kata sandi sudah diatur sebelumnya.' });
+        return;
+      }
 
-    const body = req.body as { guruPassword?: unknown; kepsekPassword?: unknown };
-    const guruPw = typeof body.guruPassword === 'string' ? body.guruPassword : '';
-    const kepsekPw = typeof body.kepsekPassword === 'string' ? body.kepsekPassword : '';
+      const body = req.body as { guruPassword?: unknown; kepsekPassword?: unknown };
+      const guruPw = typeof body.guruPassword === 'string' ? body.guruPassword : '';
+      const kepsekPw = typeof body.kepsekPassword === 'string' ? body.kepsekPassword : '';
 
-    if (guruPw.length < 4 || kepsekPw.length < 4) {
-      res.status(400).json({ error: 'Kata sandi minimal 4 karakter untuk masing-masing peran.' });
-      return;
-    }
-    if (guruPw.length > 128 || kepsekPw.length > 128) {
-      res.status(400).json({ error: 'Kata sandi maksimal 128 karakter.' });
-      return;
-    }
+      if (guruPw.length < 4 || kepsekPw.length < 4) {
+        res.status(400).json({ error: 'Kata sandi minimal 4 karakter untuk masing-masing peran.' });
+        return;
+      }
+      if (guruPw.length > 128 || kepsekPw.length > 128) {
+        res.status(400).json({ error: 'Kata sandi maksimal 128 karakter.' });
+        return;
+      }
 
-    const nextStore: AuthConfigStore = {
-      guru: hashPasscode(guruPw),
-      kepsek: hashPasscode(kepsekPw),
-    };
-    writeAuthStore(nextStore);
-    res.status(201).json({ configured: true });
+      const nextStore: AuthConfigStore = {
+        guru: hashPasscode(guruPw),
+        kepsek: hashPasscode(kepsekPw),
+      };
+      await writeAuthStore(nextStore);
+      res.status(201).json({ configured: true });
+    } catch (err) {
+      console.error('Failed to save passcodes:', err);
+      res.status(500).json({ error: 'Gagal menyimpan kata sandi ke server.' });
+    }
   });
 
-  app.post('/api/auth/login', (req, res) => {
-    if (!isPasscodeConfigured()) {
-      res.status(400).json({ error: 'Atur kata sandi awal terlebih dahulu.' });
-      return;
-    }
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      if (!(await isPasscodeConfigured())) {
+        res.status(400).json({ error: 'Atur kata sandi awal terlebih dahulu.' });
+        return;
+      }
 
-    const body = req.body as { role?: unknown; password?: unknown };
-    const role = body.role === 'Kepala Sekolah' ? 'Kepala Sekolah' : body.role === 'Guru' ? 'Guru' : null;
-    const password = typeof body.password === 'string' ? body.password : '';
+      const body = req.body as { role?: unknown; password?: unknown };
+      const role = body.role === 'Kepala Sekolah' ? 'Kepala Sekolah' : body.role === 'Guru' ? 'Guru' : null;
+      const password = typeof body.password === 'string' ? body.password : '';
 
-    if (!role) {
-      res.status(400).json({ error: 'Peran tidak valid.' });
-      return;
-    }
-    if (!verifyRolePassword(role, password)) {
-      res.status(401).json({ error: 'Kata sandi salah. Periksa lalu coba lagi.' });
-      return;
-    }
+      if (!role) {
+        res.status(400).json({ error: 'Peran tidak valid.' });
+        return;
+      }
+      if (!(await verifyRolePassword(role, password))) {
+        res.status(401).json({ error: 'Kata sandi salah. Periksa lalu coba lagi.' });
+        return;
+      }
 
-    const token = createSessionToken(role);
-    res.json({ token, role });
+      const token = createSessionToken(role);
+      res.json({ token, role });
+    } catch (err) {
+      console.error('Login failed:', err);
+      res.status(500).json({ error: 'Terjadi kesalahan saat masuk.' });
+    }
   });
 
   app.get('/api/docs', requireSession, async (_req, res) => {
@@ -1029,6 +1079,12 @@ async function startServer(): Promise<void> {
     }
   });
 
+  return app;
+}
+
+async function startServer(): Promise<void> {
+  const app = createApiApp();
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1050,7 +1106,9 @@ async function startServer(): Promise<void> {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}
