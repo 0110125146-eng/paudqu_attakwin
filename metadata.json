@@ -1,0 +1,6 @@
+{
+  "name": "Arsip Ajar Paudqu Attakwin",
+  "description": "Sistem arsip digital tersinkronisasi untuk menyimpan, mengelompokkan, mencari, dan meninjau dokumen ajar PAUD (RPPM, RPPH, Laporan, dan Worksheet).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

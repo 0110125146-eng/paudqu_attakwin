@@ -1,0 +1,187 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == '0110125146@student.nurulfikri.ac.id' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isKepalaSekolah() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'kepala_sekolah'
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.role is string && data.role in ['guru', 'kepala_sekolah'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data, docId) {
+      return data.keys().hasAll([
+          'id', 'schoolId', 'title', 'docType', 'academicYear',
+          'fileId', 'fileName', 'fileSize', 'mimeType',
+          'status', 'reviewNote', 'uploadedByUid', 'uploadedByName',
+          'reviewedByUid', 'reviewedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'schoolId', 'title', 'docType', 'academicYear',
+          'fileId', 'fileName', 'fileSize', 'mimeType',
+          'status', 'reviewNote', 'uploadedByUid', 'uploadedByName',
+          'reviewedByUid', 'reviewedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == docId && isValidId(data.id) &&
+        data.schoolId is string && data.schoolId == 'paudqu-attakwin' &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.docType is string && data.docType in ['', 'RPPM', 'RPPH', 'Laporan', 'Worksheet'] &&
+        data.academicYear is string && data.academicYear in ['', '2026/2027', '2025/2026', '2024/2025', '2023/2024'] &&
+        data.fileId is string && isValidId(data.fileId) &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255 &&
+        data.fileSize is int && data.fileSize >= 1 && data.fileSize <= 104857600 &&
+        data.mimeType is string && data.mimeType.size() <= 150 &&
+        data.status is string && data.status in ['Belum ditinjau', 'Disetujui', 'Perlu Catatan'] &&
+        data.reviewNote is string && data.reviewNote.size() <= 1000 &&
+        data.uploadedByUid is string && isValidId(data.uploadedByUid) &&
+        data.uploadedByName is string && data.uploadedByName.size() >= 1 && data.uploadedByName.size() <= 120 &&
+        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
+        data.reviewedByName is string && data.reviewedByName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    match /test/{testId} {
+      allow get: if isValidId(testId) && isSignedIn();
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUser(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().role == 'guru' ||
+          (incoming().role == 'kepala_sekolah' && isAdmin())
+        );
+      allow update: if isValidId(userId) &&
+        isValidUser(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'updatedAt'])) ||
+          (isOwner(userId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    match /documents/{docId} {
+      allow get: if isValidId(docId) &&
+        isVerifiedUser() &&
+        (existing().uploadedByUid == request.auth.uid || existing().schoolId == 'paudqu-attakwin');
+      allow list: if isVerifiedUser() &&
+        (resource.data.uploadedByUid == request.auth.uid || resource.data.schoolId == 'paudqu-attakwin');
+      allow create: if isValidId(docId) &&
+        isVerifiedUser() &&
+        isValidDocument(incoming(), docId) &&
+        incoming().uploadedByUid == request.auth.uid &&
+        incoming().status == 'Belum ditinjau' &&
+        incoming().reviewNote == '' &&
+        incoming().reviewedByUid == '' &&
+        incoming().reviewedByName == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(docId) &&
+        isVerifiedUser() &&
+        isValidDocument(incoming(), docId) &&
+        incoming().id == existing().id &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().fileId == existing().fileId &&
+        incoming().fileName == existing().fileName &&
+        incoming().fileSize == existing().fileSize &&
+        incoming().mimeType == existing().mimeType &&
+        incoming().uploadedByUid == existing().uploadedByUid &&
+        incoming().uploadedByName == existing().uploadedByName &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'docType', 'academicYear', 'status', 'reviewNote', 'reviewedByUid', 'reviewedByName', 'updatedAt'
+          ])) ||
+          (existing().status != 'Disetujui' &&
+            (existing().uploadedByUid == request.auth.uid || isKepalaSekolah()) &&
+            incoming().status == existing().status &&
+            incoming().reviewNote == existing().reviewNote &&
+            incoming().reviewedByUid == existing().reviewedByUid &&
+            incoming().reviewedByName == existing().reviewedByName &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'docType', 'academicYear', 'updatedAt'])
+          ) ||
+          (existing().status != 'Disetujui' &&
+            isKepalaSekolah() &&
+            incoming().title == existing().title &&
+            incoming().docType == existing().docType &&
+            incoming().academicYear == existing().academicYear &&
+            incoming().reviewedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewNote', 'reviewedByUid', 'reviewedByName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(docId) &&
+        isVerifiedUser() &&
+        (isAdmin() || (existing().uploadedByUid == request.auth.uid && existing().status != 'Disetujui'));
+    }
+  }
+}
