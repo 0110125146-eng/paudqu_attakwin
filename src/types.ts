@@ -32,7 +32,7 @@ export const OK_EXT = [
   'jpg',
   'jpeg',
 ];
-export const MAX_BYTES = 100 * 1024 * 1024;
+export const MAX_BYTES = 4 * 1024 * 1024;
 
 export interface ReviewHistoryEntry {
   status: ReviewStatus;

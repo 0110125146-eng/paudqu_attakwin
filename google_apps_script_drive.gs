@@ -49,7 +49,7 @@ function doPost(e) {
 
     var segments = Array.isArray(data.folderSegments)
       ? data.folderSegments
-      : ['paudqu', String(new Date().getFullYear()), 'Arsip'];
+      : ['PAUDQU', String(new Date().getFullYear()), 'Arsip'];
 
     var currentFolder = parentFolder;
     for (var i = 0; i < segments.length; i++) {

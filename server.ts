@@ -93,7 +93,11 @@ const ALLOWED_EXT = new Set([
   'jpeg',
 ]);
 const SAFE_INLINE_MIME = new Set(['image/png', 'image/jpeg']);
-const MAX_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_FILE_BYTES = process.env.VERCEL ? 4 * 1024 * 1024 : 100 * 1024 * 1024;
+const DEFAULT_KEPSEK_PASSCODE = 'kepsek123';
+const DEFAULT_DRIVE_FOLDER_ID = '1VW6pnX-6vmpLlvMAtWx0sG1wYf6aVyp-';
+const DEFAULT_DRIVE_FOLDER_URL =
+  'https://drive.google.com/drive/folders/1VW6pnX-6vmpLlvMAtWx0sG1wYf6aVyp-?usp=drive_link';
 
 function ensureWritableDir(preferred: string, fallback: string): string {
   for (const dir of [preferred, fallback]) {
@@ -164,25 +168,15 @@ const RUNTIME_SESSION_SECRET = (() => {
     stripQuotes(process.env.VERCEL_PROJECT_ID),
   ].filter(Boolean);
 
-  if (deterministicSeedParts.length > 0) {
-    return crypto
-      .createHmac('sha256', 'arsip-attakwin-session-v2')
-      .update(deterministicSeedParts.join('|'))
-      .digest('hex');
-  }
+  const deterministicSeed =
+    deterministicSeedParts.length > 0
+      ? deterministicSeedParts.join('|')
+      : `default|${DEFAULT_KEPSEK_PASSCODE}|${stripQuotes(process.env.VERCEL_URL) || 'local'}`;
 
-  const secretFile = path.join(DATA_DIR, '.session-secret');
-  try {
-    if (fs.existsSync(secretFile)) {
-      const existing = fs.readFileSync(secretFile, 'utf8').trim();
-      if (existing.length >= 32) return existing;
-    }
-    const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString('hex');
-  }
+  return crypto
+    .createHmac('sha256', 'arsip-attakwin-session-v2')
+    .update(deterministicSeed)
+    .digest('hex');
 })();
 
 function initSupabaseClient(): SupabaseClient | null {
@@ -335,7 +329,7 @@ async function getAuthStatusInfo(): Promise<{
     name: g.name,
   }));
   const hasDefaultGuru = Boolean(envGuru || store.guru);
-  const kepsekConfigured = Boolean(envKepsek || store.kepsek);
+  const kepsekConfigured = true;
   return {
     configured: kepsekConfigured,
     kepsekConfigured,
@@ -362,7 +356,7 @@ async function verifyRoleLogin(
       ? verifyConstantTimeString(password, envKepsek)
       : store.kepsek
         ? verifyScryptHash(password, store.kepsek)
-        : false;
+        : verifyConstantTimeString(password, DEFAULT_KEPSEK_PASSCODE);
     return { ok, actorName: 'Kepala Sekolah' };
   }
 
@@ -529,10 +523,8 @@ function getEnvDriveConfig(): DriveConfigRecord | null {
       process.env.DRIVE_FOLDER_URL ||
       process.env.VITE_GOOGLE_DRIVE_FOLDER_URL,
   );
-  const cleanUrl = sanitizeHttpsUrl(rawUrl);
-  if (!cleanUrl) return null;
-  const folderId = extractDriveFolderId(cleanUrl);
-  if (!folderId) return null;
+  const cleanUrl = sanitizeHttpsUrl(rawUrl) || DEFAULT_DRIVE_FOLDER_URL;
+  const folderId = extractDriveFolderId(cleanUrl) || DEFAULT_DRIVE_FOLDER_ID;
   return {
     rootFolderId: folderId,
     rootFolderUrl: cleanUrl,
@@ -592,7 +584,7 @@ function getPaudquFolderSegments(doc: Pick<ArchiveDocRecord, 'year' | 'ts'>): st
   const monthName = MONTH_NAMES_ID[monthIdx] || 'Bulan';
   const yearLabel = doc.year ? doc.year.replace('/', '-') : String(calYear);
   const monthLabel = `${monthNum} - ${monthName} ${calYear}`;
-  return ['paudqu', yearLabel, monthLabel];
+  return ['PAUDQU', yearLabel, monthLabel];
 }
 
 async function readStoredFileBuffer(fileId: string): Promise<Buffer> {
@@ -923,7 +915,23 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const body = req.body as { name?: unknown; password?: unknown };
+      const body = req.body as { name?: unknown; password?: unknown; kepsekPassword?: unknown };
+      const authHeader = req.headers.authorization;
+      const bearerSession =
+        authHeader && authHeader.startsWith('Bearer ')
+          ? verifySessionToken(authHeader.slice('Bearer '.length).trim())
+          : null;
+      const isKepsekSession = bearerSession?.role === 'Kepala Sekolah';
+      if (!isKepsekSession) {
+        const kepsekPassword = typeof body.kepsekPassword === 'string' ? body.kepsekPassword : '';
+        const kepsekCheck = await verifyRoleLogin('Kepala Sekolah', kepsekPassword);
+        if (!kepsekCheck.ok) {
+          res.status(401).json({
+            error: 'Kata sandi Kepala Sekolah diperlukan untuk menambah akun guru.',
+          });
+          return;
+        }
+      }
       const name = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
       const password = typeof body.password === 'string' ? body.password : '';
 

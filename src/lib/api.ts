@@ -39,11 +39,12 @@ export async function setupPasscodes(
 export async function addGuruAccount(
   name: string,
   password: string,
+  kepsekPassword?: string,
 ): Promise<{ guru: GuruProfile; gurus: GuruProfile[] }> {
   const res = await fetch('/api/auth/gurus', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, password }),
+    body: JSON.stringify({ name, password, kepsekPassword }),
   });
   return parseJson<{ guru: GuruProfile; gurus: GuruProfile[] }>(res);
 }

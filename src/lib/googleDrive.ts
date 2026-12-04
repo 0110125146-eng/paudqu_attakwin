@@ -11,7 +11,7 @@ import type { ArchiveDoc, DriveFileInfo } from '../types.ts';
 
 export const SCOPES = ['https://www.googleapis.com/auth/drive.file'] as const;
 
-const ROOT_FOLDER_NAME = 'Arsip Paudqu Attakwin';
+const ROOT_FOLDER_NAME = 'PAUDQU';
 
 const MONTH_NAMES_ID = [
   'Januari',
@@ -221,7 +221,7 @@ export function getDocYearMonthLabels(doc: Pick<ArchiveDoc, 'year' | 'ts'>): {
   return {
     yearLabel,
     monthLabel,
-    folderPath: `${ROOT_FOLDER_NAME} / ${yearLabel} / ${monthLabel}`,
+    folderPath: `PAUDQU / ${yearLabel} / ${monthLabel}`,
   };
 }
 
@@ -231,17 +231,17 @@ export async function ensureArchiveFolderHierarchy(
   monthLabel: string,
   preferredRootId?: string,
 ): Promise<{ rootFolder: DriveFileNode; yearFolder: DriveFileNode; monthFolder: DriveFileNode }> {
-  let rootFolder: DriveFileNode | null = null;
+  let baseFolder: DriveFileNode | null = null;
   if (preferredRootId) {
-    rootFolder = await getFolderById(accessToken, preferredRootId);
+    baseFolder = await getFolderById(accessToken, preferredRootId);
   }
-  if (!rootFolder) {
-    rootFolder = await findOrCreateFolder(accessToken, ROOT_FOLDER_NAME);
-  }
+  const paudquFolder = baseFolder
+    ? await findOrCreateFolder(accessToken, ROOT_FOLDER_NAME, baseFolder.id)
+    : await findOrCreateFolder(accessToken, ROOT_FOLDER_NAME);
 
-  const yearFolder = await findOrCreateFolder(accessToken, yearLabel, rootFolder.id);
+  const yearFolder = await findOrCreateFolder(accessToken, yearLabel, paudquFolder.id);
   const monthFolder = await findOrCreateFolder(accessToken, monthLabel, yearFolder.id);
-  return { rootFolder, yearFolder, monthFolder };
+  return { rootFolder: baseFolder ?? paudquFolder, yearFolder, monthFolder };
 }
 
 export async function uploadBlobToDrive(

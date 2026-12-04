@@ -234,7 +234,44 @@ const tgl = () =>
     year: 'numeric',
   });
 
+const SESSION_STORAGE_KEY = 'arsip_attakwin_session';
+
+function loadStoredSession(): { token: string; role: UserRole; actorName: string } | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { token?: string; role?: UserRole; actorName?: string };
+    if (
+      typeof parsed.token === 'string' &&
+      parsed.token &&
+      (parsed.role === 'Guru' || parsed.role === 'Kepala Sekolah')
+    ) {
+      return {
+        token: parsed.token,
+        role: parsed.role,
+        actorName: typeof parsed.actorName === 'string' && parsed.actorName ? parsed.actorName : parsed.role,
+      };
+    }
+  } catch {
+    // ignore invalid stored session
+  }
+  return null;
+}
+
+function saveStoredSession(session: { token: string; role: UserRole; actorName: string } | null): void {
+  try {
+    if (session) {
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+    } else {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export default function App() {
+  const initialSession = useRef(loadStoredSession()).current;
   const [authConfigured, setAuthConfigured] = useState<boolean | null>(null);
   const [gurus, setGurus] = useState<GuruProfile[]>([]);
   const [hasDefaultGuru, setHasDefaultGuru] = useState(false);
@@ -242,9 +279,10 @@ export default function App() {
   const [addingGuru, setAddingGuru] = useState(false);
   const [newGuruName, setNewGuruName] = useState('');
   const [newGuruPw, setNewGuruPw] = useState('');
-  const [token, setToken] = useState<string | null>(null);
-  const [role, setRole] = useState<UserRole | null>(null);
-  const [actorName, setActorName] = useState<string>('');
+  const [newGuruKepsekPw, setNewGuruKepsekPw] = useState('');
+  const [token, setToken] = useState<string | null>(initialSession?.token ?? null);
+  const [role, setRole] = useState<UserRole | null>(initialSession?.role ?? null);
+  const [actorName, setActorName] = useState<string>(initialSession?.actorName ?? '');
   const [pendingRole, setPendingRole] = useState<UserRole>('Guru');
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
@@ -329,9 +367,14 @@ export default function App() {
           setShareEmailsInput(cfg.sharedEmails.join(', '));
         }
       } catch (err) {
-        if (err instanceof Error && err.message.includes('kedaluwarsa')) {
+        if (
+          err instanceof Error &&
+          (err.message.includes('kedaluwarsa') || err.message.includes('Sesi masuk'))
+        ) {
+          saveStoredSession(null);
           setToken(null);
           setRole(null);
+          setActorName('');
         }
       }
     },
@@ -494,14 +537,19 @@ export default function App() {
       setLoginErr('Kata sandi guru minimal 4 karakter.');
       return;
     }
+    if (!newGuruKepsekPw) {
+      setLoginErr('Masukkan kata sandi Kepala Sekolah untuk menambah guru.');
+      return;
+    }
     setAuthBusy(true);
     try {
-      const created = await addGuruAccount(cleanName, newGuruPw);
+      const created = await addGuruAccount(cleanName, newGuruPw, newGuruKepsekPw);
       setGurus(created.gurus);
       setSelectedGuruId(created.guru.id);
       setAddingGuru(false);
       setNewGuruName('');
       setNewGuruPw('');
+      setNewGuruKepsekPw('');
       setPassword('');
       setSetupSuccess(
         `Akun guru "${created.guru.name}" ditambahkan. Masukkan kata sandinya untuk masuk.`,
@@ -527,9 +575,11 @@ export default function App() {
         password,
         pendingRole === 'Guru' ? selectedGuruId : undefined,
       );
+      const nextActor = res.actorName || res.role;
+      saveStoredSession({ token: res.token, role: res.role, actorName: nextActor });
       setToken(res.token);
       setRole(res.role);
-      setActorName(res.actorName || res.role);
+      setActorName(nextActor);
       setPassword('');
       setView('home');
       setFlash(null);
@@ -555,7 +605,7 @@ export default function App() {
       return;
     }
     if (selectedFile.size > MAX_BYTES) {
-      setUploadErr('Ukuran berkas melebihi 100 MB. Pilih berkas lain.');
+      setUploadErr('Ukuran berkas melebihi 4 MB. Pilih berkas lain.');
       return;
     }
 
@@ -1105,6 +1155,15 @@ export default function App() {
                           maxLength={128}
                           required
                         />
+                        <label htmlFor="new-guru-kepsek-pw">Kata sandi Kepala Sekolah</label>
+                        <input
+                          type={showPw ? 'text' : 'password'}
+                          id="new-guru-kepsek-pw"
+                          placeholder="Verifikasi sandi Kepala Sekolah"
+                          value={newGuruKepsekPw}
+                          onChange={(e) => setNewGuruKepsekPw(e.target.value)}
+                          required
+                        />
                       </>
                     ) : (
                       <>
@@ -1277,6 +1336,7 @@ export default function App() {
               type="button"
               className="btn link"
               onClick={() => {
+                saveStoredSession(null);
                 setToken(null);
                 setRole(null);
                 setActorName('');
