@@ -276,9 +276,18 @@ async function writeAuthStore(store: AuthConfigStore): Promise<void> {
   fs.renameSync(tmp, AUTH_FILE);
 }
 
+function getEnvPasscodes(): { guru: string; kepsek: string } {
+  const guru = stripQuotes(
+    process.env.GURU_PASSCODE || process.env.GURU_PASSWORD || process.env.PASSCODE_GURU,
+  );
+  const kepsek = stripQuotes(
+    process.env.KEPSEK_PASSCODE || process.env.KEPSEK_PASSWORD || process.env.PASSCODE_KEPSEK,
+  );
+  return { guru, kepsek };
+}
+
 async function isPasscodeConfigured(): Promise<boolean> {
-  const envGuru = process.env.GURU_PASSCODE?.trim();
-  const envKepsek = process.env.KEPSEK_PASSCODE?.trim();
+  const { guru: envGuru, kepsek: envKepsek } = getEnvPasscodes();
   if (envGuru && envKepsek) return true;
   const store = await readAuthStore();
   const hasGuru = Boolean(envGuru || store.guru);
@@ -287,8 +296,7 @@ async function isPasscodeConfigured(): Promise<boolean> {
 }
 
 async function verifyRolePassword(role: UserRole, password: string): Promise<boolean> {
-  const envGuru = process.env.GURU_PASSCODE?.trim();
-  const envKepsek = process.env.KEPSEK_PASSCODE?.trim();
+  const { guru: envGuru, kepsek: envKepsek } = getEnvPasscodes();
 
   if (role === 'Guru' && envGuru) {
     return verifyConstantTimeString(password, envGuru);
@@ -402,7 +410,43 @@ function sanitizeHttpsUrl(raw: unknown): string {
   return '';
 }
 
+function extractDriveFolderId(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (/^[a-zA-Z0-9_-]{10,128}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const folderMatch = parsed.pathname.match(/\/folders\/([a-zA-Z0-9_-]{10,128})/);
+    if (folderMatch?.[1]) return folderMatch[1];
+    const idParam = parsed.searchParams.get('id');
+    if (idParam && /^[a-zA-Z0-9_-]{10,128}$/.test(idParam)) return idParam;
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
+function getEnvDriveConfig(): DriveConfigRecord | null {
+  const rawUrl = stripQuotes(
+    process.env.GOOGLE_DRIVE_FOLDER_URL ||
+      process.env.DRIVE_FOLDER_URL ||
+      process.env.VITE_GOOGLE_DRIVE_FOLDER_URL,
+  );
+  const cleanUrl = sanitizeHttpsUrl(rawUrl);
+  if (!cleanUrl) return null;
+  const folderId = extractDriveFolderId(cleanUrl);
+  if (!folderId) return null;
+  return {
+    rootFolderId: folderId,
+    rootFolderUrl: cleanUrl,
+    ownerEmail: stripQuotes(process.env.GOOGLE_DRIVE_OWNER_EMAIL) || 'Drive Sekolah',
+    sharedAnyone: true,
+    sharedEmails: [],
+    updatedAt: Date.now(),
+  };
+}
+
 async function readDriveConfig(): Promise<DriveConfigRecord | null> {
+  let saved: DriveConfigRecord | null = null;
   if (supabase) {
     try {
       const { data, error } = await supabase.storage
@@ -410,18 +454,30 @@ async function readDriveConfig(): Promise<DriveConfigRecord | null> {
         .download('__drive_config.json');
       if (!error && data) {
         const text = await data.text();
-        return JSON.parse(text) as DriveConfigRecord;
+        saved = JSON.parse(text) as DriveConfigRecord;
       }
     } catch {
       // Fallback to local if not yet created
     }
   }
-  if (!fs.existsSync(DRIVE_CONFIG_FILE)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(DRIVE_CONFIG_FILE, 'utf8')) as DriveConfigRecord;
-  } catch {
-    return null;
+  if (!saved && fs.existsSync(DRIVE_CONFIG_FILE)) {
+    try {
+      saved = JSON.parse(fs.readFileSync(DRIVE_CONFIG_FILE, 'utf8')) as DriveConfigRecord;
+    } catch {
+      saved = null;
+    }
   }
+  const envCfg = getEnvDriveConfig();
+  if (envCfg) {
+    return saved
+      ? {
+          ...saved,
+          rootFolderId: envCfg.rootFolderId,
+          rootFolderUrl: envCfg.rootFolderUrl,
+        }
+      : envCfg;
+  }
+  return saved;
 }
 
 async function writeDriveConfig(cfg: DriveConfigRecord): Promise<void> {
@@ -536,6 +592,7 @@ export function createApiApp(): express.Express {
 
   app.get('/api/auth/status', async (_req, res) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       res.json({ configured: await isPasscodeConfigured() });
     } catch (err) {
       console.error('Failed to read auth status:', err);
@@ -954,6 +1011,7 @@ export function createApiApp(): express.Express {
 
   app.get('/api/drive/config', requireSession, async (_req, res) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       const config = await readDriveConfig();
       res.json({ config });
     } catch (err) {
@@ -964,8 +1022,10 @@ export function createApiApp(): express.Express {
 
   app.put('/api/drive/config', requireSession, async (req: SessionRequest, res: Response) => {
     const body = req.body as Partial<DriveConfigRecord>;
-    const rootFolderId = typeof body.rootFolderId === 'string' ? body.rootFolderId.trim().slice(0, 128) : '';
     const rootFolderUrl = sanitizeHttpsUrl(body.rootFolderUrl);
+    const providedId =
+      typeof body.rootFolderId === 'string' ? body.rootFolderId.trim().slice(0, 128) : '';
+    const rootFolderId = providedId || (rootFolderUrl ? extractDriveFolderId(rootFolderUrl) : '');
     const ownerEmail = typeof body.ownerEmail === 'string' ? body.ownerEmail.trim().slice(0, 200) : '';
     const sharedAnyone = Boolean(body.sharedAnyone);
     const sharedEmails = Array.isArray(body.sharedEmails)
@@ -975,7 +1035,7 @@ export function createApiApp(): express.Express {
       : [];
 
     if (!rootFolderId || !rootFolderUrl) {
-      res.status(400).json({ error: 'Data folder Google Drive tidak valid.' });
+      res.status(400).json({ error: 'Tautan folder Google Drive tidak valid.' });
       return;
     }
 

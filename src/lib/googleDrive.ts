@@ -28,7 +28,20 @@ const MONTH_NAMES_ID = [
   'Desember',
 ];
 
-const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
+const activeFirebaseConfig = {
+  ...firebaseConfig,
+  ...(env.VITE_FIREBASE_API_KEY ? { apiKey: env.VITE_FIREBASE_API_KEY } : {}),
+  ...(env.VITE_FIREBASE_AUTH_DOMAIN ? { authDomain: env.VITE_FIREBASE_AUTH_DOMAIN } : {}),
+  ...(env.VITE_FIREBASE_PROJECT_ID ? { projectId: env.VITE_FIREBASE_PROJECT_ID } : {}),
+  ...(env.VITE_FIREBASE_STORAGE_BUCKET ? { storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET } : {}),
+  ...(env.VITE_FIREBASE_MESSAGING_SENDER_ID
+    ? { messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID }
+    : {}),
+  ...(env.VITE_FIREBASE_APP_ID ? { appId: env.VITE_FIREBASE_APP_ID } : {}),
+};
+
+const app = getApps().length ? getApps()[0] : initializeApp(activeFirebaseConfig);
 const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
@@ -67,6 +80,21 @@ export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken
     }
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'domain-anda';
+      throw new Error(
+        `Domain "${host}" belum diizinkan di Firebase Authentication. Tambahkan "${host}" di Firebase Console (proyek ${activeFirebaseConfig.projectId}) → Authentication → Settings → Authorized domains.`,
+      );
+    }
+    if (code === 'auth/popup-closed-by-user') {
+      throw new Error('Jendela masuk Google ditutup sebelum proses selesai.');
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('Pop-up masuk Google diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.');
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
@@ -79,6 +107,21 @@ export async function signOutGoogleDrive(): Promise<void> {
 
 export function getDriveAccessToken(): string | null {
   return cachedAccessToken;
+}
+
+export function extractDriveFolderId(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (/^[a-zA-Z0-9_-]{10,128}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const folderMatch = parsed.pathname.match(/\/folders\/([a-zA-Z0-9_-]{10,128})/);
+    if (folderMatch?.[1]) return folderMatch[1];
+    const idParam = parsed.searchParams.get('id');
+    if (idParam && /^[a-zA-Z0-9_-]{10,128}$/.test(idParam)) return idParam;
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
 }
 
 function escapeDriveQuery(val: string): string {

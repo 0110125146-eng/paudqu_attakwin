@@ -15,6 +15,7 @@ import {
 } from './lib/api.ts';
 import {
   ensureArchiveFolderHierarchy,
+  extractDriveFolderId,
   getDocYearMonthLabels,
   initGoogleDriveAuth,
   moveDriveFileToYearMonth,
@@ -292,6 +293,8 @@ export default function App() {
   const [driveConfig, setDriveConfig] = useState<DriveConfig | null>(null);
   const [driveBusy, setDriveBusy] = useState(false);
   const [driveMsg, setDriveMsg] = useState<['ok' | 'err' | 'info', string] | null>(null);
+  const [showDrivePreview, setShowDrivePreview] = useState(false);
+  const [driveUrlInput, setDriveUrlInput] = useState('');
   const [driveConfirm, setDriveConfirm] = useState<
     | { kind: 'sync_all'; docs: ArchiveDoc[] }
     | { kind: 'sync_one'; doc: ArchiveDoc }
@@ -688,6 +691,48 @@ export default function App() {
       setDriveToken(null);
       setDriveEmail('');
       setDriveMsg(['info', 'Koneksi Google Drive di browser ini diputuskan.']);
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleSaveDriveFolderUrl = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    const raw = driveUrlInput.trim();
+    const folderId = extractDriveFolderId(raw);
+    if (!folderId) {
+      setDriveMsg([
+        'err',
+        'Masukkan tautan folder Google Drive yang valid (contoh: https://drive.google.com/drive/folders/...).',
+      ]);
+      return;
+    }
+    setDriveBusy(true);
+    setDriveMsg(null);
+    try {
+      const normalizedUrl = raw.startsWith('https://')
+        ? raw
+        : `https://drive.google.com/drive/folders/${folderId}`;
+      const nextCfg = await saveDriveConfig(token, {
+        rootFolderId: folderId,
+        rootFolderUrl: normalizedUrl,
+        ownerEmail: driveConfig?.ownerEmail || 'Drive Sekolah',
+        sharedAnyone: true,
+        sharedEmails: driveConfig?.sharedEmails ?? [],
+      });
+      setDriveConfig(nextCfg);
+      setDriveUrlInput('');
+      setShowDrivePreview(true);
+      setDriveMsg([
+        'ok',
+        'Tautan 1 Google Drive sekolah tersimpan. Guru dan Kepala Sekolah dapat melihat isi Drive dan mengunduh.',
+      ]);
+    } catch (err) {
+      setDriveMsg([
+        'err',
+        err instanceof Error ? err.message : 'Gagal menyimpan tautan folder Google Drive.',
+      ]);
     } finally {
       setDriveBusy(false);
     }
@@ -1215,10 +1260,10 @@ export default function App() {
               </div>
 
               <div className="card">
-                <h2 className="sh mt-0 mb-1.5">1 Google Drive Sekolah (Folder Tahun / Bulan)</h2>
+                <h2 className="sh mt-0 mb-1.5">1 Google Drive Sekolah (Lihat &amp; Unduh)</h2>
                 <p className="text-(--mut) text-[15px] mt-0 mb-3">
-                  Semua berkas disimpan ke satu folder Google Drive sekolah agar dapat diakses oleh
-                  Guru dan Kepala Sekolah, tersusun otomatis per Tahun dan per Bulan.
+                  Guru dan Kepala Sekolah dapat melihat isi folder Google Drive sekolah (tersusun
+                  per Tahun dan per Bulan) serta mengunduh berkas tanpa perlu masuk akun Google.
                 </p>
 
                 {driveMsg && (
@@ -1232,74 +1277,133 @@ export default function App() {
                     <strong>Status Drive Sekolah:</strong>{' '}
                     {driveConfig?.rootFolderUrl ? (
                       <>
-                        Aktif ({driveConfig.ownerEmail || '1 Drive'}) ·{' '}
-                        {docs.filter((d) => Boolean(d.drive?.fileId)).length}/{docs.length} berkas
-                        tersinkron
+                        Aktif ({driveConfig.ownerEmail || 'Folder Sekolah'}) · Mode Lihat &amp; Unduh
                       </>
                     ) : (
-                      'Belum diatur — hubungkan 1 akun Google Drive sekolah.'
+                      'Belum ditautkan. Tempel tautan folder Drive di pengaturan admin atau isi GOOGLE_DRIVE_FOLDER_URL di server.'
                     )}
                   </div>
                   {driveToken && (
                     <div className="mt-1">
-                      <strong>Akun terhubung:</strong> {driveEmail}
+                      <strong>Akun admin terhubung:</strong> {driveEmail}
                     </div>
                   )}
                 </div>
 
-                <div className="row">
-                  {!driveToken ? (
-                    <GoogleSignInButton
-                      onClick={() => void handleConnectGoogleDrive()}
-                      disabled={driveBusy}
-                    />
-                  ) : (
-                    <>
-                      <button
-                        type="button"
+                {driveConfig?.rootFolderUrl && (
+                  <>
+                    <div className="row mb-3">
+                      {driveConfig.rootFolderId &&
+                        /^[a-zA-Z0-9_-]{10,128}$/.test(driveConfig.rootFolderId) && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => setShowDrivePreview((prev) => !prev)}
+                          >
+                            {showDrivePreview ? 'Tutup Isi Drive' : 'Lihat Isi Drive di Sini'}
+                          </button>
+                        )}
+                      <a
+                        href={driveConfig.rootFolderUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="btn sec"
-                        onClick={() => void handleDisconnectGoogleDrive()}
-                        disabled={driveBusy}
                       >
-                        Putuskan Drive
-                      </button>
-                      {docs.some((d) => !d.drive?.fileId) && (
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={driveBusy}
-                          onClick={() =>
-                            setDriveConfirm({
-                              kind: 'sync_all',
-                              docs: docs.filter((d) => !d.drive?.fileId),
-                            })
-                          }
-                        >
-                          Kirim {docs.filter((d) => !d.drive?.fileId).length} berkas ke 1 Drive
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn sec"
-                        disabled={driveBusy}
-                        onClick={() => setDriveConfirm({ kind: 'share_folder' })}
-                      >
-                        Atur akses Guru &amp; Kepsek
-                      </button>
-                    </>
-                  )}
+                        Buka Google Drive (Lihat &amp; Unduh)
+                      </a>
+                    </div>
 
-                  {driveConfig?.rootFolderUrl && (
-                    <a
-                      href={driveConfig.rootFolderUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn sec"
-                    >
-                      Buka Folder 1 Drive
-                    </a>
-                  )}
-                </div>
+                    {showDrivePreview &&
+                      driveConfig.rootFolderId &&
+                      /^[a-zA-Z0-9_-]{10,128}$/.test(driveConfig.rootFolderId) && (
+                        <div className="mb-3">
+                          <iframe
+                            title="Isi Folder 1 Google Drive Sekolah"
+                            src={`https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(driveConfig.rootFolderId)}#list`}
+                            className="w-full h-[380px] rounded-xl border border-(--line) bg-white"
+                          />
+                          <p className="text-(--mut) text-[14px] mt-1.5 mb-0">
+                            Pastikan folder di Google Drive disetel &ldquo;Siapa saja yang memiliki
+                            tautan dapat melihat&rdquo; (Viewer) agar daftar berkas tampil dan bisa
+                            langsung diunduh.
+                          </p>
+                        </div>
+                      )}
+                  </>
+                )}
+
+                <details className="mt-2 border-t border-(--line) pt-2.5">
+                  <summary className="cursor-pointer font-bold text-[15px] text-(--mut)">
+                    Pengaturan Admin Drive (opsional)
+                  </summary>
+                  <div className="mt-3">
+                    <form onSubmit={handleSaveDriveFolderUrl} className="mb-3">
+                      <label htmlFor="drive-folder-url" className="mt-0">
+                        Tautan Folder 1 Google Drive Sekolah (tanpa login Google)
+                      </label>
+                      <div className="row mt-1.5">
+                        <input
+                          type="url"
+                          id="drive-folder-url"
+                          placeholder="https://drive.google.com/drive/folders/..."
+                          value={driveUrlInput}
+                          onChange={(e) => setDriveUrlInput(e.target.value)}
+                          disabled={driveBusy}
+                        />
+                        <button type="submit" className="btn sec" disabled={driveBusy}>
+                          {driveBusy ? 'Menyimpan...' : 'Simpan Tautan Drive'}
+                        </button>
+                      </div>
+                    </form>
+
+                    <p className="text-(--mut) text-[14px] mt-0 mb-2">
+                      Atau hubungkan akun Google pengelola (khusus domain terdaftar di Firebase Auth)
+                      untuk sinkronisasi otomatis folder Tahun / Bulan:
+                    </p>
+                    <div className="row">
+                      {!driveToken ? (
+                        <GoogleSignInButton
+                          onClick={() => void handleConnectGoogleDrive()}
+                          disabled={driveBusy}
+                        />
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="btn sec"
+                            onClick={() => void handleDisconnectGoogleDrive()}
+                            disabled={driveBusy}
+                          >
+                            Putuskan Drive
+                          </button>
+                          {docs.some((d) => !d.drive?.fileId) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={driveBusy}
+                              onClick={() =>
+                                setDriveConfirm({
+                                  kind: 'sync_all',
+                                  docs: docs.filter((d) => !d.drive?.fileId),
+                                })
+                              }
+                            >
+                              Kirim {docs.filter((d) => !d.drive?.fileId).length} berkas ke 1 Drive
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn sec"
+                            disabled={driveBusy}
+                            onClick={() => setDriveConfirm({ kind: 'share_folder' })}
+                          >
+                            Atur akses Guru &amp; Kepsek
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </details>
               </div>
 
               <div className="card">
@@ -1786,20 +1890,18 @@ export default function App() {
                   rel="noopener noreferrer"
                   className="btn sec"
                 >
-                  Buka di Google Drive
+                  Lihat di Google Drive
                 </a>
               ) : (
-                driveToken && (
-                  <button
-                    type="button"
+                driveConfig?.rootFolderUrl && (
+                  <a
+                    href={driveConfig.rootFolderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="btn sec"
-                    disabled={driveBusy}
-                    onClick={() =>
-                      setDriveConfirm({ kind: 'sync_one', doc: selectedDoc })
-                    }
                   >
-                    Simpan ke 1 Drive
-                  </button>
+                    Buka Folder Drive
+                  </a>
                 )
               )}
               <button

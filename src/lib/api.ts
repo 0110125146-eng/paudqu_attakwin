@@ -17,7 +17,7 @@ async function parseJson<T>(res: Response): Promise<T> {
 }
 
 export async function getAuthStatus(): Promise<{ configured: boolean }> {
-  const res = await fetch('/api/auth/status');
+  const res = await fetch('/api/auth/status', { cache: 'no-store' });
   return parseJson<{ configured: boolean }>(res);
 }
 
@@ -121,6 +121,7 @@ export async function markApprovalsRead(token: string, docId?: string): Promise<
 
 export async function fetchDriveConfig(token: string): Promise<DriveConfig | null> {
   const res = await fetch('/api/drive/config', {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = await parseJson<{ config: DriveConfig | null }>(res);
