@@ -1357,8 +1357,9 @@ export default function App() {
                     </form>
 
                     <p className="text-(--mut) text-[14px] mt-0 mb-2">
-                      Atau hubungkan akun Google pengelola (khusus domain terdaftar di Firebase Auth)
-                      untuk sinkronisasi otomatis folder Tahun / Bulan:
+                      Khusus domain yang sudah terdaftar di Firebase Auth (misalnya preview AI
+                      Studio), Anda juga bisa menghubungkan akun Google pengelola. Di Vercel, cukup
+                      gunakan tautan folder di atas tanpa perlu masuk Google:
                     </p>
                     <div className="row">
                       {!driveToken ? (

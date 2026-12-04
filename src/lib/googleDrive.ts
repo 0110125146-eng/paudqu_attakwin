@@ -81,17 +81,18 @@ export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
   } catch (err: unknown) {
-    const code = (err as { code?: string } | null)?.code;
-    if (code === 'auth/unauthorized-domain') {
+    const code = (err as { code?: string } | null)?.code || '';
+    const message = (err as { message?: string } | null)?.message || '';
+    if (code === 'auth/unauthorized-domain' || message.includes('unauthorized-domain')) {
       const host = typeof window !== 'undefined' ? window.location.hostname : 'domain-anda';
       throw new Error(
-        `Domain "${host}" belum diizinkan di Firebase Authentication. Tambahkan "${host}" di Firebase Console (proyek ${activeFirebaseConfig.projectId}) → Authentication → Settings → Authorized domains.`,
+        `Domain "${host}" belum diizinkan di Firebase Auth (${activeFirebaseConfig.projectId}). Untuk Vercel, gunakan cara tanpa login Google: tempel tautan folder Drive di kolom "Tautan Folder 1 Google Drive Sekolah" atau isi GOOGLE_DRIVE_FOLDER_URL di Vercel.`,
       );
     }
-    if (code === 'auth/popup-closed-by-user') {
+    if (code === 'auth/popup-closed-by-user' || message.includes('popup-closed-by-user')) {
       throw new Error('Jendela masuk Google ditutup sebelum proses selesai.');
     }
-    if (code === 'auth/popup-blocked') {
+    if (code === 'auth/popup-blocked' || message.includes('popup-blocked')) {
       throw new Error('Pop-up masuk Google diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.');
     }
     throw err;

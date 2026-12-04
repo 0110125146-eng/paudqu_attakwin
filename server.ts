@@ -140,14 +140,41 @@ const SUPABASE_BUCKET = stripQuotes(process.env.SUPABASE_STORAGE_BUCKET) || 'ars
 
 const RUNTIME_SESSION_SECRET = (() => {
   const envSecret = stripQuotes(process.env.SESSION_SECRET);
-  if (envSecret.length >= 16) return envSecret;
-  if (SUPABASE_SERVICE_ROLE_KEY) {
+  if (envSecret) {
     return crypto
-      .createHmac('sha256', 'arsip-attakwin-session-v1')
-      .update(SUPABASE_SERVICE_ROLE_KEY)
+      .createHmac('sha256', 'arsip-attakwin-session-env-v1')
+      .update(envSecret)
       .digest('hex');
   }
-  return crypto.randomBytes(32).toString('hex');
+  const deterministicSeedParts = [
+    SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_URL,
+    stripQuotes(process.env.GURU_PASSCODE || process.env.GURU_PASSWORD || process.env.PASSCODE_GURU),
+    stripQuotes(
+      process.env.KEPSEK_PASSCODE || process.env.KEPSEK_PASSWORD || process.env.PASSCODE_KEPSEK,
+    ),
+    stripQuotes(process.env.VERCEL_PROJECT_ID),
+  ].filter(Boolean);
+
+  if (deterministicSeedParts.length > 0) {
+    return crypto
+      .createHmac('sha256', 'arsip-attakwin-session-v2')
+      .update(deterministicSeedParts.join('|'))
+      .digest('hex');
+  }
+
+  const secretFile = path.join(DATA_DIR, '.session-secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const existing = fs.readFileSync(secretFile, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
 })();
 
 function initSupabaseClient(): SupabaseClient | null {
