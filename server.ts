@@ -543,6 +543,170 @@ function getEnvDriveConfig(): DriveConfigRecord | null {
   };
 }
 
+const MONTH_NAMES_ID = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+function sanitizeAppsScriptWebhookUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'script.google.com' || parsed.hostname === 'script.googleusercontent.com')
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
+function getGoogleDriveWebhookConfig(): { url: string; secret: string } {
+  const url = sanitizeAppsScriptWebhookUrl(
+    stripQuotes(process.env.GOOGLE_DRIVE_WEBHOOK_URL || process.env.DRIVE_WEBHOOK_URL),
+  );
+  const secret = stripQuotes(
+    process.env.GOOGLE_DRIVE_WEBHOOK_SECRET || process.env.DRIVE_WEBHOOK_SECRET,
+  );
+  return { url, secret };
+}
+
+function getPaudquFolderSegments(doc: Pick<ArchiveDocRecord, 'year' | 'ts'>): string[] {
+  const dt = new Date(doc.ts || Date.now());
+  const calYear = dt.getFullYear();
+  const monthIdx = dt.getMonth();
+  const monthNum = String(monthIdx + 1).padStart(2, '0');
+  const monthName = MONTH_NAMES_ID[monthIdx] || 'Bulan';
+  const yearLabel = doc.year ? doc.year.replace('/', '-') : String(calYear);
+  const monthLabel = `${monthNum} - ${monthName} ${calYear}`;
+  return ['paudqu', yearLabel, monthLabel];
+}
+
+async function readStoredFileBuffer(fileId: string): Promise<Buffer> {
+  if (supabase) {
+    const { data, error } = await supabase.storage.from(SUPABASE_BUCKET).download(fileId);
+    if (error || !data) {
+      throw new Error('Berkas tidak ditemukan di penyimpanan server.');
+    }
+    return Buffer.from(await data.arrayBuffer());
+  }
+  const filePath = resolveInsideUploads(fileId);
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error('Berkas tidak ditemukan di server.');
+  }
+  return fs.readFileSync(filePath);
+}
+
+interface DriveWebhookSyncResult {
+  attempted: boolean;
+  ok: boolean;
+  folderPath?: string;
+  driveInfo?: DriveFileInfo;
+  error?: string;
+}
+
+async function uploadDocViaAppsScriptWebhook(
+  doc: ArchiveDocRecord,
+): Promise<DriveWebhookSyncResult> {
+  const { url, secret } = getGoogleDriveWebhookConfig();
+  if (!url) {
+    return { attempted: false, ok: false };
+  }
+
+  try {
+    const fileBuffer = await readStoredFileBuffer(doc.fileId);
+    if (fileBuffer.length > 28 * 1024 * 1024) {
+      return {
+        attempted: true,
+        ok: false,
+        error: 'Ukuran berkas melebihi batas pengiriman otomatis ke Drive (28 MB).',
+      };
+    }
+
+    const driveCfg = await readDriveConfig();
+    const folderSegments = getPaudquFolderSegments(doc);
+    const folderPath = folderSegments.join(' / ');
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(45000),
+      body: JSON.stringify({
+        secret,
+        rootFolderId: driveCfg?.rootFolderId || '',
+        folderSegments,
+        fileName: doc.fileName || `${doc.title}.bin`,
+        mimeType: doc.fileType || 'application/octet-stream',
+        fileBase64: fileBuffer.toString('base64'),
+      }),
+    });
+
+    const rawText = await res.text();
+    let parsed: {
+      ok?: boolean;
+      fileId?: string;
+      webViewLink?: string;
+      folderPath?: string;
+      error?: string;
+    };
+    try {
+      parsed = JSON.parse(rawText) as typeof parsed;
+    } catch {
+      return {
+        attempted: true,
+        ok: false,
+        error:
+          'Webhook Apps Script tidak mengembalikan JSON. Pastikan akses Web App disetel "Who has access: Anyone".',
+      };
+    }
+
+    if (!res.ok || !parsed.ok || !parsed.fileId) {
+      return {
+        attempted: true,
+        ok: false,
+        error: parsed.error || `Gagal mengirim berkas ke Apps Script (${res.status}).`,
+      };
+    }
+
+    const cleanLink =
+      sanitizeHttpsUrl(parsed.webViewLink) ||
+      `https://drive.google.com/file/d/${encodeURIComponent(parsed.fileId)}/view`;
+
+    return {
+      attempted: true,
+      ok: true,
+      folderPath: parsed.folderPath || folderPath,
+      driveInfo: {
+        fileId: parsed.fileId,
+        webViewLink: cleanLink,
+        folderPath: parsed.folderPath || folderPath,
+        syncedAt: Date.now(),
+        syncedByEmail: driveCfg?.ownerEmail || 'Drive Sekolah',
+      },
+    };
+  } catch (err) {
+    return {
+      attempted: true,
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal menghubungi webhook Google Drive.',
+    };
+  }
+}
+
 async function readDriveConfig(): Promise<DriveConfigRecord | null> {
   let saved: DriveConfigRecord | null = null;
   if (supabase) {
@@ -1094,7 +1258,34 @@ export function createApiApp(): express.Express {
         }
         const mapped = mapSupabaseRow(updateRes.data as SupabaseDocRow);
         if (!mapped.history.length) mapped.history = nextHistory;
-        res.json({ doc: mapped });
+
+        let finalDoc = mapped;
+        let driveSync: DriveWebhookSyncResult = { attempted: false, ok: false };
+        if (status === 'Disetujui' && !mapped.drive?.fileId) {
+          driveSync = await uploadDocViaAppsScriptWebhook(mapped);
+          if (driveSync.ok && driveSync.driveInfo) {
+            const driveUpdate = await supabase
+              .from('arsip_documents')
+              .update({
+                drive_info: driveSync.driveInfo,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', docId);
+            if (!driveUpdate.error || driveUpdate.error.message.includes('drive_info')) {
+              finalDoc = { ...mapped, drive: driveSync.driveInfo };
+            }
+          }
+        }
+
+        res.json({
+          doc: finalDoc,
+          driveSync: {
+            attempted: driveSync.attempted,
+            ok: driveSync.ok,
+            folderPath: driveSync.folderPath,
+            error: driveSync.error,
+          },
+        });
         return;
       }
 
@@ -1107,7 +1298,25 @@ export function createApiApp(): express.Express {
       const prevHistory = Array.isArray(docs[idx].history) ? docs[idx].history : [];
       docs[idx] = { ...docs[idx], status, note, history: [...prevHistory, entry] };
       writeLocalDocs(docs);
-      res.json({ doc: docs[idx] });
+
+      let driveSync: DriveWebhookSyncResult = { attempted: false, ok: false };
+      if (status === 'Disetujui' && !docs[idx].drive?.fileId) {
+        driveSync = await uploadDocViaAppsScriptWebhook(docs[idx]);
+        if (driveSync.ok && driveSync.driveInfo) {
+          docs[idx] = { ...docs[idx], drive: driveSync.driveInfo };
+          writeLocalDocs(docs);
+        }
+      }
+
+      res.json({
+        doc: docs[idx],
+        driveSync: {
+          attempted: driveSync.attempted,
+          ok: driveSync.ok,
+          folderPath: driveSync.folderPath,
+          error: driveSync.error,
+        },
+      });
     } catch (err) {
       console.error('Review update failed:', err);
       res.status(500).json({ error: 'Gagal menyimpan tinjauan.' });
@@ -1198,7 +1407,10 @@ export function createApiApp(): express.Express {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const config = await readDriveConfig();
-      res.json({ config });
+      const webhookConfigured = Boolean(getGoogleDriveWebhookConfig().url);
+      res.json({
+        config: config ? { ...config, webhookConfigured } : null,
+      });
     } catch (err) {
       console.error('Failed to read Drive config:', err);
       res.status(500).json({ error: 'Gagal memuat konfigurasi Google Drive.' });

@@ -105,12 +105,22 @@ export async function groupDoc(
   return data.doc;
 }
 
+export interface ReviewDocResponse {
+  doc: ArchiveDoc;
+  driveSync?: {
+    attempted?: boolean;
+    ok?: boolean;
+    folderPath?: string;
+    error?: string;
+  };
+}
+
 export async function reviewDoc(
   token: string,
   id: string,
   status: ReviewStatus,
   note: string,
-): Promise<ArchiveDoc> {
+): Promise<ReviewDocResponse> {
   const res = await fetch(`/api/docs/${encodeURIComponent(id)}/review`, {
     method: 'PATCH',
     headers: {
@@ -119,8 +129,7 @@ export async function reviewDoc(
     },
     body: JSON.stringify({ status, note }),
   });
-  const data = await parseJson<{ doc: ArchiveDoc }>(res);
-  return data.doc;
+  return parseJson<ReviewDocResponse>(res);
 }
 
 export async function markApprovalsRead(token: string, docId?: string): Promise<void> {

@@ -57,6 +57,7 @@ export interface DriveConfig {
   sharedAnyone: boolean;
   sharedEmails: string[];
   updatedAt: number;
+  webhookConfigured?: boolean;
 }
 
 export interface ArchiveDoc {

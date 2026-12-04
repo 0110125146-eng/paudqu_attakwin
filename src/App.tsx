@@ -653,15 +653,26 @@ export default function App() {
     setReviewing(true);
     setRvErr('');
     try {
-      const updated = await reviewDoc(token, rvId, rvStatus, rvNote);
-      setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      const result = await reviewDoc(token, rvId, rvStatus, rvNote);
+      setDocs((prev) => prev.map((d) => (d.id === result.doc.id ? result.doc : d)));
       setRvId(null);
-      setFlash([
-        'ok',
-        rvStatus === 'Disetujui'
-          ? 'Dokumen disetujui dan notifikasi dikirim ke Guru.'
-          : 'Status tinjauan tersimpan.',
-      ]);
+      if (rvStatus === 'Disetujui') {
+        if (result.driveSync?.ok) {
+          setFlash([
+            'ok',
+            `Dokumen disetujui, notifikasi dikirim ke Guru, dan berkas otomatis masuk ke Google Drive (${result.driveSync.folderPath}).`,
+          ]);
+        } else if (result.driveSync?.attempted && !result.driveSync.ok) {
+          setFlash([
+            'info',
+            `Dokumen disetujui dan notifikasi dikirim ke Guru. Sinkronisasi otomatis Google Drive gagal: ${result.driveSync.error || 'Periksa konfigurasi Apps Script.'}`,
+          ]);
+        } else {
+          setFlash(['ok', 'Dokumen disetujui dan notifikasi dikirim ke Guru.']);
+        }
+      } else {
+        setFlash(['ok', 'Status tinjauan tersimpan.']);
+      }
     } catch (err) {
       setRvErr(err instanceof Error ? err.message : 'Gagal menyimpan status tinjauan.');
     } finally {
@@ -1468,6 +1479,12 @@ export default function App() {
                     ) : (
                       'Belum ditautkan. Tempel tautan folder Drive di pengaturan admin atau isi GOOGLE_DRIVE_FOLDER_URL di server.'
                     )}
+                  </div>
+                  <div className="mt-1">
+                    <strong>Otomatis ke Drive saat Disetujui Kepsek (paudqu / tahun ajaran / bulan):</strong>{' '}
+                    {driveConfig?.webhookConfigured
+                      ? 'Aktif (Apps Script terhubung)'
+                      : 'Belum diatur — isi GOOGLE_DRIVE_WEBHOOK_URL di Vercel setelah deploy Google Apps Script.'}
                   </div>
                   {driveToken && (
                     <div className="mt-1">
