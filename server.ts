@@ -207,6 +207,24 @@ function verifyConstantTimeString(input: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+let bucketVerified = false;
+
+async function ensureSupabaseBucket(): Promise<void> {
+  if (!supabase || bucketVerified) return;
+  const { error: getErr } = await supabase.storage.getBucket(SUPABASE_BUCKET);
+  if (!getErr) {
+    bucketVerified = true;
+    return;
+  }
+  const { error: createErr } = await supabase.storage.createBucket(SUPABASE_BUCKET, {
+    public: false,
+  });
+  if (createErr && !/already exists/i.test(createErr.message)) {
+    throw new Error(`Bucket '${SUPABASE_BUCKET}': ${createErr.message}`);
+  }
+  bucketVerified = true;
+}
+
 async function readAuthStore(): Promise<AuthConfigStore> {
   if (supabase) {
     try {
@@ -230,17 +248,28 @@ async function readAuthStore(): Promise<AuthConfigStore> {
 
 async function writeAuthStore(store: AuthConfigStore): Promise<void> {
   if (supabase) {
-    const payload = Buffer.from(JSON.stringify(store, null, 2), 'utf8');
-    const { error } = await supabase.storage
-      .from(SUPABASE_BUCKET)
-      .upload('__auth_config.json', payload, {
-        contentType: 'application/json',
-        upsert: true,
-      });
-    if (error) {
-      throw new Error(`Storage auth save failed: ${error.message}`);
+    try {
+      await ensureSupabaseBucket();
+      const payload = Buffer.from(JSON.stringify(store, null, 2), 'utf8');
+      const { error } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .upload('__auth_config.json', payload, {
+          contentType: 'application/json',
+          upsert: true,
+        });
+      if (error) {
+        throw new Error(error.message);
+      }
+      return;
+    } catch (supaErr) {
+      if (process.env.VERCEL) {
+        const detail = supaErr instanceof Error ? supaErr.message : String(supaErr);
+        throw new Error(
+          `Supabase Storage gagal (${detail}). Pastikan SUPABASE_SERVICE_ROLE_KEY memakai service_role key (bukan anon key), atau isi GURU_PASSCODE & KEPSEK_PASSCODE di Environment Variables Vercel.`,
+        );
+      }
+      console.warn('Supabase auth save failed, falling back to local file:', supaErr);
     }
-    return;
   }
   const tmp = `${AUTH_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
@@ -397,13 +426,17 @@ async function readDriveConfig(): Promise<DriveConfigRecord | null> {
 
 async function writeDriveConfig(cfg: DriveConfigRecord): Promise<void> {
   if (supabase) {
+    await ensureSupabaseBucket();
     const payload = Buffer.from(JSON.stringify(cfg, null, 2), 'utf8');
-    await supabase.storage
+    const { error } = await supabase.storage
       .from(SUPABASE_BUCKET)
       .upload('__drive_config.json', payload, {
         contentType: 'application/json',
         upsert: true,
       });
+    if (error) {
+      throw new Error(`Storage Drive config save failed: ${error.message}`);
+    }
     return;
   }
   const tmp = `${DRIVE_CONFIG_FILE}.tmp`;
@@ -538,7 +571,11 @@ export function createApiApp(): express.Express {
       res.status(201).json({ configured: true });
     } catch (err) {
       console.error('Failed to save passcodes:', err);
-      res.status(500).json({ error: 'Gagal menyimpan kata sandi ke server.' });
+      const msg =
+        err instanceof Error && err.message.includes('Supabase Storage')
+          ? err.message
+          : 'Gagal menyimpan kata sandi ke server.';
+      res.status(500).json({ error: msg });
     }
   });
 
@@ -626,6 +663,7 @@ export function createApiApp(): express.Express {
 
       try {
         if (supabase) {
+          await ensureSupabaseBucket();
           const fileBuffer = fs.readFileSync(localPath);
           const { error: uploadErr } = await supabase.storage
             .from(SUPABASE_BUCKET)
