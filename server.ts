@@ -130,14 +130,14 @@ const stripQuotes = (val: string | undefined): string =>
 
 function normalizeHttpUrl(raw: string): string | null {
   if (!raw || /^MY_/i.test(raw)) return null;
-  let candidate = raw;
+  let candidate = raw.replace(/\s+/g, '').replace(/\/+$/, '');
   if (/^[a-zA-Z0-9-]+\.supabase\.(co|in|net)(\/.*)?$/i.test(candidate)) {
     candidate = `https://${candidate}`;
   }
   try {
     const parsed = new URL(candidate);
     if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
-      return candidate;
+      return parsed.origin;
     }
   } catch {
     // Invalid URL format
@@ -245,6 +245,18 @@ async function ensureSupabaseBucket(): Promise<void> {
   if (!getErr) {
     bucketVerified = true;
     return;
+  }
+  if (/fetch failed/i.test(getErr.message)) {
+    const host = (() => {
+      try {
+        return new URL(SUPABASE_URL).hostname;
+      } catch {
+        return SUPABASE_URL || '(kosong)';
+      }
+    })();
+    throw new Error(
+      `Tidak dapat terhubung ke Supabase (${host}): ${getErr.message}. Periksa SUPABASE_URL di Vercel dan pastikan project Supabase aktif (tidak paused).`,
+    );
   }
   const { error: createErr } = await supabase.storage.createBucket(SUPABASE_BUCKET, {
     public: false,
